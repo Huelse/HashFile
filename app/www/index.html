@@ -156,18 +156,22 @@
     const fallback = { sdk: null, usable: false, standalone: false, language: navigator.language || 'zh-CN' };
     try {
       const { TrimApp } = await import('./vendor/trim-web-app.js');
-      const sdk = new TrimApp();
-      // 非宿主环境下与宿主的握手不会有应答，ready() 可能一直挂着 —— 加超时兜底，
-      // 保证 __sdkReady 总会落定，前端不会卡在「等 SDK」的中间态
+      const sdk = new TrimApp({ appName: 'HashFile' });
+      // SDK 探测扩展宿主可能需要 5 秒，给握手和读取平台配置留出时间。
       let timer;
-      const timeout = new Promise((_, rej) => { timer = setTimeout(rej, 3000); });
-      // race 由 ready() 先落定时这条 rejection 无人接管，会在控制台留下
-      // 「Uncaught (in promise) undefined」，故先挂一个空 catch 再参赛
-      timeout.catch(() => {});
-      await Promise.race([sdk.ready(), timeout]);
-      clearTimeout(timer);
+      const timeout = new Promise((_, reject) => { timer = setTimeout(reject, 10000); });
       let language = fallback.language;
-      try { language = (await sdk.getPlatformConfig())?.language || language; } catch { /* 用浏览器语言兜底 */ }
+      try {
+        await Promise.race([sdk.ready(), timeout]);
+        if (!sdk.isStandaloneWeb) {
+          try {
+            const config = await Promise.race([sdk.getPlatformConfig(), timeout]);
+            language = config?.language || language;
+          } catch { /* 用浏览器语言兜底 */ }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
       const standalone = sdk.isWeb && sdk.isStandaloneWeb;
       // ready() 成功代表 JS SDK 已初始化：Web 宿主可直接调用，原生 App 可用原生桥接，
       // 独立浏览器则走 openAppAuth。Web + 非 standalone 才有 openFileManager 等宿主 Web 方法。

@@ -13,3 +13,23 @@
 * 已授权的目录可在界面右上角的**已授权目录**里查看和删除
 * 如提示无权限，请先在应用设置内添加文件夹**只读**权限
 * `app/ui/config` 中添加 fileTypes 可右键打开方式并计算文件哈希值，例如：`"fileTypes": ["mp4", "mkv", "avi", "zip", "rar", "7z"]`
+
+## 维护飞牛前端 SDK
+
+`@trimjs/web-app` 的版本固定在 `package.json` 中。仓库和安装包都包含生成的 `app/www/vendor/trim-web-app.js`，日常打包和 NAS 运行无需 Node.js 或 npm。
+
+在项目根目录按锁文件安装依赖并校验前端文件。
+
+```sh
+npm ci --ignore-scripts
+npm run check-sdk
+```
+
+运行 `npm run upgrade-sdk` 可升级到 npm 的 latest 版本并自动同步。若要指定版本，可按下面的示例安装并同步。
+
+```sh
+npm install --ignore-scripts --save-dev --save-exact @trimjs/web-app@0.7.0
+npm run sync-sdk
+```
+
+升级后运行 `npm run check-sdk` 和 `fnpack build`，在 fnOS 验证文件和目录选择、独立浏览器授权回调及打开目录功能。将 `package.json`、`package-lock.json` 和生成的 SDK 文件一起提交。

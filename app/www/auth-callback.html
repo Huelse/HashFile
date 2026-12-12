@@ -28,14 +28,13 @@
     const message = document.getElementById('message');
     const messageType = 'hashfile:auth-callback';
 
+    const callbackUrl = window.location.href;
     try {
-      const { TrimApp } = await import('./vendor/trim-web-app.js');
-      const sdk = new TrimApp();
-      await sdk.ready();
-      const result = sdk.parseAppAuthCallback(window.location.href);
-
-      // 回调 URL 带有授权状态和所选路径，读取后立即从地址栏与当前历史项移除。
+      // 先移除历史项中的授权参数，解析回调无需等待宿主握手。
       window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+      const { TrimApp } = await import('./vendor/trim-web-app.js');
+      const sdk = new TrimApp({ appName: 'HashFile' });
+      const result = sdk.parseAppAuthCallback(callbackUrl);
 
       if (!window.opener || window.opener.closed) {
         title.textContent = '授权结果未返回';
@@ -48,7 +47,6 @@
       }
     } catch (error) {
       console.warn('Unable to process the authorization callback:', error);
-      window.history.replaceState(null, '', window.location.pathname + window.location.hash);
       title.textContent = '无法读取授权结果';
       message.textContent = '请回到 HashFile 原窗口重试。';
     }

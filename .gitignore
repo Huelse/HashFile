@@ -3,3 +3,4 @@ __pycache__/
 .zcode/
 *.fpk
 *.db
+node_modules/

@@ -1,0 +1,12 @@
+{
+  "name": "hash-file",
+  "private": true,
+  "scripts": {
+    "sync-sdk": "node scripts/sync-sdk.mjs",
+    "check-sdk": "node scripts/sync-sdk.mjs --check",
+    "upgrade-sdk": "npm install --ignore-scripts --save-dev --save-exact @trimjs/web-app@latest && npm run sync-sdk"
+  },
+  "devDependencies": {
+    "@trimjs/web-app": "0.7.0"
+  }
+}
