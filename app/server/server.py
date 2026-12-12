@@ -2,6 +2,7 @@
 """HashFile web server — serves static UI and /api/hash endpoint."""
 
 import os
+import stat
 import json
 import time
 import uuid
@@ -54,9 +55,20 @@ ALGO_CMDS = {
     "blake3": os.path.join(_SERVER_DIR, "bin", "b3sum"),
 }
 
-# 单任务内的并行度：留 1 核给系统/Web 服务。*sum 为外部子进程，
-# 线程池只是阻塞等待其 I/O，GIL 不影响子进程本身的 CPU 并行。
-_MAX_WORKERS = max(1, (os.cpu_count() or 2) - 1)
+
+def _worker_limit():
+    default = max(1, min(4, (os.cpu_count() or 2) - 1))
+    try:
+        value = int(os.environ.get("HASHFILE_MAX_WORKERS", default))
+    except ValueError:
+        return default
+    return value if 1 <= value <= 64 else default
+
+
+# 所有用户共享一个线程池，限制同时运行的哈希子进程数。
+_MAX_WORKERS = _worker_limit()
+_hash_pool = concurrent.futures.ThreadPoolExecutor(max_workers=_MAX_WORKERS)
+
 
 _db_lock = threading.Lock()
 
@@ -119,6 +131,7 @@ def _init_db():
         if "elapsed_ms" not in cols:
             conn.execute("ALTER TABLE hash_history ADD COLUMN elapsed_ms INTEGER")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hh_uid ON hash_history(uid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_hh_latest ON hash_history(uid, path, algo)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hh_path ON hash_history(path)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hh_hash ON hash_history(hash)")
 
@@ -138,24 +151,51 @@ def _save_history_one(entry, uid):
 
 PER_PAGE = 20
 
+def _list_duplicates(uid, q, offset):
+    # 先取最新记录再排除失败项，避免把旧版本的哈希当作当前值。
+    # 搜索和分页均作用于组，命中任一路径时返回完整组。
+    args = [uid]
+    search = ""
+    if q:
+        search = "AND MAX(path LIKE ? OR hash LIKE ?)"
+        args.extend([f"%{q}%"] * 2)
+    common = f"""
+        WITH latest AS (
+            SELECT * FROM hash_history WHERE hash IS NOT NULL AND id IN (
+                SELECT MAX(id) FROM hash_history WHERE uid = ? GROUP BY path, algo
+            )
+        ), duplicates AS (
+            SELECT algo, hash FROM latest GROUP BY algo, hash
+            HAVING COUNT(*) > 1 {search}
+        )
+    """
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        total = conn.execute(common + "SELECT COUNT(*) FROM duplicates", args).fetchone()[0]
+        rows = conn.execute(common + """
+            SELECT id, path, algo, hash, elapsed_ms, created_at FROM latest
+            JOIN (SELECT * FROM duplicates ORDER BY algo, hash LIMIT ? OFFSET ?)
+            USING (algo, hash) ORDER BY algo, hash, id DESC
+        """, (*args, PER_PAGE, offset)).fetchall()
+    return [dict(r) for r in rows], total
+
+
 def _list_history(uid, q=None, page=1, dup=False):
     offset = (page - 1) * PER_PAGE
     where = "uid = ?"
     args = [uid]
     if dup:
-        # 仅保留出现次数 > 1 的 hash（相同文件），hash 为 NULL 的错误行排除
-        where += " AND hash IS NOT NULL AND hash IN (SELECT hash FROM hash_history WHERE uid = ? AND hash IS NOT NULL GROUP BY hash HAVING COUNT(*) > 1)"
-        args.append(uid)
+        return _list_duplicates(uid, q, offset)
     if q:
         pattern = f"%{q}%"
         where += " AND (path LIKE ? OR hash LIKE ?)"
         args += [pattern, pattern]
-    order = "hash, id DESC" if dup else "id DESC"
     with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT id, path, algo, hash, elapsed_ms, created_at FROM hash_history"
-            f" WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            f" WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
             (*args, PER_PAGE, offset)
         ).fetchall()
         total = conn.execute(
@@ -188,8 +228,8 @@ TASK_TTL = 3600  # 已结束任务保留 1 小时，供前端（含刷新后）�
 # 未结束任务的硬上限：timeout=0（前端「无限制」）时子进程可以永久阻塞，
 # 这类任务 finished_at 永远是 None，只按 TASK_TTL 回收的话会永远留在内存里
 TASK_MAX_AGE = 24 * 3600
-# 每个用户同时进行的任务数上限。每个任务 = 1 个线程 + 1 个 _MAX_WORKERS 线程池，
-# 不设限的话连点几次就能把机器上的 *sum 子进程数乘上去
+PURGE_INTERVAL = 60
+# 每个用户同时进行的任务数上限，含扫描目录和等待工作线程的任务。
 MAX_TASKS_PER_UID = 3
 # 单次 status 响应最多返回的结果条数，配合 since 把响应体钉死为常量大小
 STATUS_CHUNK = 500
@@ -251,23 +291,27 @@ def compute_hashes(path, algos, recursive, expected, sub_timeout=None, task=None
         # 静默吞错（walk 默认 onerror=None）或抛 raw PermissionError
         if not os.access(path, os.R_OK):
             raise PermissionError(NO_PERMISSION)
-        if recursive:
-            def _on_walk_error(err):
-                # os.walk 默认会静默吞掉 scandir 抛出的 OSError，必须显式收集
-                if isinstance(err, PermissionError):
-                    walk_errors.append(err.filename)
-            for root, dirs, names in os.walk(path, onerror=_on_walk_error):
+
+        def _on_walk_error(err):
+            if isinstance(err, PermissionError):
+                walk_errors.append(err.filename)
+
+        # 与 hashcli 的 find -H -type f 一致，只跟随显式传入的软链接。
+        for root, dirs, names in os.walk(path, onerror=_on_walk_error):
+            if task is not None and task["cancelled"]:
+                return []
+            dirs.sort()
+            for name in sorted(names):
                 if task is not None and task["cancelled"]:
                     return []
-                dirs.sort()
-                for name in sorted(names):
-                    files.append(os.path.join(root, name))
-        else:
-            files = sorted(
-                os.path.join(path, f)
-                for f in os.listdir(path)
-                if os.path.isfile(os.path.join(path, f))
-            )
+                filename = os.path.join(root, name)
+                try:
+                    if stat.S_ISREG(os.lstat(filename).st_mode):
+                        files.append(filename)
+                except OSError as exc:
+                    _on_walk_error(exc)
+            if not recursive:
+                break
 
     if task is not None:
         # walk_errors 会在循环前作为 error 行预填入 results，每条计为 1
@@ -279,38 +323,62 @@ def compute_hashes(path, algos, recursive, expected, sub_timeout=None, task=None
     if walk_errors:
         first_algo = algos[0]
         for d in walk_errors:
-            results.append({"file": d, "algo": first_algo, "hash": None,
+            results.append({"file": _display_path(d), "algo": first_algo, "hash": None,
                             "error": NO_PERMISSION})
         if task is not None:
             task["done"] = len(results)
             task["results"] = results  # 预填的 error 行也即时可见
             for r in results:
+                if task["cancelled"]:
+                    return results
                 _save_history_one(r, task["uid"])
 
-    # 并行计算：把 (file, algo) 展平为工作单元，用线程池并发执行 *sum 子进程。
-    # append/done/发布/落库全在主线程的 as_completed 循环里，worker 只返回 entry，
-    # 天然无竞态。*sum 为外部子进程，线程只是阻塞等待其 I/O，GIL 不影响并行。
-    jobs = [(f, a) for f in files for a in algos if ALGO_CMDS.get(a)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
-        future_map = {pool.submit(_hash_one, f, a, expected, sub_timeout, task): (f, a)
-                      for f, a in jobs}
-        for fut in concurrent.futures.as_completed(future_map):
-            if task is not None and task["cancelled"]:
-                for x in future_map:  # 取消尚未开始的 future，已完成的仍收集
-                    x.cancel()
+    # 每个任务只预取两轮工作。等待时定期检查取消，避免排在其他长任务
+    # 后面的任务必须等到有空闲 worker 才能退出。
+    jobs = ((f, a) for f in files for a in algos if a in ALGO_CMDS)
+    pending = set()
+    try:
+        while task is None or not task["cancelled"]:
+            while len(pending) < 2 * _MAX_WORKERS:
+                job = next(jobs, None)
+                if job is None:
+                    break
+                pending.add(_hash_pool.submit(_hash_one, *job, expected, sub_timeout, task))
+            if not pending:
                 break
-            entry = fut.result()
-            if entry is None:  # worker 检测到 cancelled，跳过
-                continue
-            results.append(entry)
+            ready, pending = concurrent.futures.wait(
+                pending, timeout=0.25, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in ready:
+                entry = future.result()
+                if entry is None:
+                    continue
+                results.append(entry)
+                if task is not None:
+                    task["done"] = len(results)
+                    task["results"] = results
+                    _save_history_one(entry, task["uid"])
+    finally:
+        # 取消或写库异常时只清理本任务。等待已启动的 worker 注销子进程
+        # 后，_run_hash_task 才能安全释放 procs。
+        if pending:
             if task is not None:
-                task["done"] = len(results)
-                # 每完成一项即发布，运行中的轮询可拿到已完成部分供前端实时渲染
-                task["results"] = results
-                # 即时落库：即便后续任务被取消或网关中断，已算出的结果也已持久化
-                _save_history_one(entry, task["uid"])
+                task["cancelled"] = True
+                _kill_task_procs(task)
+            running = [future for future in pending if not future.cancel()]
+            if running:
+                concurrent.futures.wait(running)
 
     return results
+
+
+def _display_path(path):
+    # os.walk 用 surrogateescape 保留非法字节，SQLite TEXT 和 JSON 需要合法 UTF-8。
+    try:
+        path.encode("utf-8")
+        return path
+    except UnicodeEncodeError:
+        escaped = path.replace("\\", "\\\\").encode("utf-8", "backslashreplace")
+        return "[非 UTF-8] " + escaped.decode("utf-8")
 
 
 def _hash_one(f, a, expected, sub_timeout, task):
@@ -318,6 +386,9 @@ def _hash_one(f, a, expected, sub_timeout, task):
     返回 entry dict；若任务已取消则返回 None。"""
     if task is not None and task["cancelled"]:
         return None
+    display = _display_path(f)
+    if display != f:
+        return {"file": display, "algo": a, "hash": None, "error": "文件名不是有效的 UTF-8，已跳过"}
     cmd = ALGO_CMDS.get(a)
     hash_val = None
     err = None
@@ -671,21 +742,27 @@ class HashHandler(SimpleHTTPRequestHandler):
             self.end_headers()
 
     def _handle_api(self, parsed):
-        qs = parse_qs(parsed.query)
-        path = qs.get("path", [""])[0].strip()
+        try:
+            qs = parse_qs(parsed.query, errors="strict")
+        except UnicodeDecodeError:
+            return self._json({"success": False, "error": "请求参数不是有效的 UTF-8"}, 400)
+        path = qs.get("path", [""])[0]
         algo_param = qs.get("algo", ["sha256"])[0].strip()
         recursive = qs.get("recursive", ["false"])[0].lower() == "true"
         expected = qs.get("expected", [""])[0].strip()
 
-        if not path:
+        if not path.strip():
             return self._json({"success": False, "error": "path parameter is required"}, 400)
         if not os.path.exists(path):
             return self._json({"success": False, "error": f"Path not found: {path}"}, 404)
 
+        if not (os.path.isfile(path) or os.path.isdir(path)):
+            return self._json({"success": False, "error": "请选择普通文件或目录"}, 400)
+
         if algo_param == "all":
             algos = list(ALGO_CMDS)
         else:
-            algos = [a.strip() for a in algo_param.split(",") if a.strip() in ALGO_CMDS]
+            algos = list(dict.fromkeys(a.strip() for a in algo_param.split(",") if a.strip() in ALGO_CMDS))
             if not algos:
                 return self._json({"success": False, "error": f"No valid algorithm: {algo_param}"}, 400)
 
@@ -735,7 +812,6 @@ class HashHandler(SimpleHTTPRequestHandler):
         return task
 
     def _handle_hash_status(self, parsed):
-        _purge_tasks()  # 长期无新提交时也能回收过期任务占用的内存
         task = self._get_task(parsed)
         if not task:
             return self._json({"success": False, "error": "任务不存在或已过期"}, 404)
@@ -838,6 +914,15 @@ class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
     """监听 Unix Socket 的 HTTP 服务，供 fnOS 统一网关转发请求。"""
     address_family = socket.AF_UNIX
     daemon_threads = True
+
+    _next_purge = 0
+
+    def service_actions(self):
+        # serve_forever 在空闲时也会周期调用此钩子，无需额外的常驻线程。
+        now = time.monotonic()
+        if now >= self._next_purge:
+            self._next_purge = now + PURGE_INTERVAL
+            _purge_tasks()
 
     def server_bind(self):
         try:

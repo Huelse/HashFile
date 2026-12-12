@@ -89,8 +89,8 @@ pathInput.addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
 
 async function run() {
   if (activeController) return;  // 已有任务进行中（回车键不受 submitBtn.disabled 约束）
-  const path = realPath.trim();  // 输入框失焦时显示的是语义化路径，真实路径只认 realPath
-  if (!path) { showError('请输入文件或目录路径'); return; }
+  const path = realPath;  // 输入框失焦时显示的是语义化路径，真实路径只认 realPath
+  if (!path.trim()) { showError('请输入文件或目录路径'); return; }
 
   const algos = getSelectedAlgos();
   if (algos.length === 0) { showError('请至少选择一种哈希算法'); return; }
@@ -249,13 +249,13 @@ pathInput.addEventListener('input', () => { realPath = pathInput.value; });
 pathInput.addEventListener('blur', showSemantic);
 
 async function showSemantic() {
-  const p = realPath.trim();
-  if (!p) return;
+  const p = realPath;
+  if (!p.trim()) return;
   const seq = ++_semSeq;
   if (!semCache.has(p)) await convertPaths([p]);
   const sem = semCache.get(p);
   // 请求返回时用户可能已重新聚焦或改了路径：状态变了就丢弃这次结果
-  if (seq !== _semSeq || !sem || document.activeElement === pathInput || realPath.trim() !== p) return;
+  if (seq !== _semSeq || !sem || document.activeElement === pathInput || realPath !== p) return;
   pathInput.value = sem;
   pathInput.classList.add('is-semantic');
 }
@@ -274,9 +274,12 @@ function setPath(p) {
 let _semPending = new Set();
 let _semTimer = null;
 
+// 服务端转义后的非法编码路径仅供展示，不能交给 fnOS 转换或打开。
+const displayOnly = path => path.startsWith('[非 UTF-8] ');
+
 function queueConvert(files) {
   if (semDisabled) return;
-  for (const f of files) if (!semCache.has(f)) _semPending.add(f);
+  for (const f of files) if (!displayOnly(f) && !semCache.has(f)) _semPending.add(f);
   scheduleConvert();
 }
 
@@ -662,7 +665,9 @@ function closeHistory() {
   historyOverlay.hidden = true;
 }
 
+let historySeq = 0;
 async function loadHistory() {
+  const seq = ++historySeq;
   historyList.innerHTML = '<p class="hist-empty">加载中…</p>';
   historyPager.innerHTML = '';
   const params = new URLSearchParams({ page: _hPage });
@@ -671,11 +676,13 @@ async function loadHistory() {
   try {
     const res  = await fetch('api/history?' + params);
     const data = await res.json();
+    if (seq !== historySeq) return;
     if (!data.success) { historyList.innerHTML = `<p class="hist-empty">${esc(data.error)}</p>`; return; }
     if (_hDup) renderDupGroups(data.entries);
     else renderHistoryList(data.entries);
     renderPager(data.page, data.pages);
   } catch {
+    if (seq !== historySeq) return;
     historyList.innerHTML = '<p class="hist-empty">加载失败</p>';
   }
 }
@@ -707,7 +714,7 @@ function renderHistoryList(entries) {
       <td class="ht-time">${fmtDuration(entry.elapsed_ms)}</td>
       <td class="ht-time">${esc(entry.created_at)}</td>
       <td class="ht-action">
-        <button class="btn-open" data-p="${esc(dirName(entry.path))}">打开目录</button>
+        ${openDirButton(entry.path)}
         <button class="btn-copy hist-del">删除</button></td>
     `;
     bindCopyCell(tr.querySelector('.ht-path'), entry.path);
@@ -727,18 +734,17 @@ function renderHistoryList(entries) {
   historyList.appendChild(table);
 }
 
-// 相同文件分组视图：后端按 hash 排序返回，连续相同 hash 聚为一组
+// 相同文件分组视图：后端按算法和哈希值返回完整分组
 function renderDupGroups(entries) {
   if (entries.length === 0) {
     historyList.innerHTML = '<p class="hist-empty">没有相同哈希值的文件</p>';
     return;
   }
-  // 按 hash 聚合（顺序即组顺序）
   const groups = [];
   let cur = null;
   for (const e of entries) {
-    if (!cur || cur.hash !== e.hash) {
-      cur = { hash: e.hash, files: [] };
+    if (!cur || cur.algo !== e.algo || cur.hash !== e.hash) {
+      cur = { algo: e.algo, hash: e.hash, files: [] };
       groups.push(cur);
     }
     cur.files.push(e);
@@ -764,7 +770,7 @@ function renderDupGroups(entries) {
         <span class="dup-path ht-copy" title="${esc(e.path)}">${esc(name)}</span>
         <span class="dup-algo">${fmtAlgo(e.algo)}</span>
         <span class="dup-time">${esc(e.created_at)}</span>
-        <button class="btn-open" data-p="${esc(dirName(e.path))}">打开目录</button>`;
+        ${openDirButton(e.path)}`;
       bindCopyCell(li.querySelector('.dup-path'), e.path);
       list.appendChild(li);
     }
@@ -826,6 +832,11 @@ function bucketOf(r, expected) {
   return String(r.hash).toLowerCase() === expected ? 'ok' : 'fail';
 }
 
+function openDirButton(path) {
+  if (displayOnly(path)) return '';
+  return `<button class="btn-open" data-p="${esc(dirName(path))}">打开目录</button>`;
+}
+
 function buildRowHTML(r, expected, bucket) {
   const hasError = bucket === 'err';
   const cls = (!expected || hasError) ? '' : ` class="${bucket === 'ok' ? 'row-ok' : 'row-fail'}"`;
@@ -846,7 +857,7 @@ function buildRowHTML(r, expected, bucket) {
   }
 
   // 出错的行没有哈希可复制，但仍然可以去目录里看看文件出了什么问题
-  const openBtn = `<button class="btn-open" data-p="${esc(dirName(r.file))}">打开目录</button>`;
+  const openBtn = openDirButton(r.file);
   const copyCell = hasError
     ? `<td class="col-action">${openBtn}</td>`
     : `<td class="col-action">${openBtn}<button class="btn-copy" data-v="${esc(r.hash)}">复制</button></td>`;

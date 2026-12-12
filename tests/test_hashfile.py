@@ -1,0 +1,234 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode, urlparse
+
+from app.server import server as s
+
+
+class HashTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.files = self.root / "files"
+        self.files.mkdir()
+        db = patch.multiple(s, DATA_DIR=tmp.name, DB_PATH=str(self.root / "test.db"),
+                            _write_conn=None, _tasks={})
+        db.start()
+        self.addCleanup(db.stop)
+        self.addCleanup(self.close_db)
+        s._init_db()
+
+    def close_db(self):
+        if s._write_conn:
+            s._write_conn.close()
+
+    def request(self, method, uid="1", **params):
+        handler = object.__new__(s.HashHandler)
+        handler.headers = {"X-Trim-Userid": uid}
+        reply = {}
+        def capture(data, status=200):
+            json.dumps(data, ensure_ascii=False).encode()
+            reply.update(data, code=status)
+        handler._json = capture
+        getattr(handler, "_handle_" + method)(urlparse("/?" + urlencode(params)))
+        return reply
+
+    def submit(self, path, **params):
+        reply = self.request("api", path=path, **params)
+        self.assertEqual(reply["code"], 202, reply)
+        return s._tasks[reply["task"]]
+
+    def finish(self, task, uid="1"):
+        end = time.monotonic() + 5
+        while not task["finished_at"] and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertIsNotNone(task["finished_at"])
+        self.assertIsNone(task["error"])
+        return self.request("hash_status", uid=uid, id=task["id"])
+
+    def test_space(self):
+        (self.files / "a").write_bytes(b"one")
+        path = self.files / "a "
+        path.write_bytes(b"two")
+        result = self.finish(self.submit(path))["results"][0]
+        self.assertEqual(result["file"], str(path))
+        self.assertEqual(result["hash"], hashlib.sha256(b"two").hexdigest())
+
+    def test_bad_encoding(self):
+        with open(os.fsencode(self.files) + b"/bad\xff", "wb"):
+            pass
+        (self.files / "ok").touch()
+        data = self.finish(self.submit(self.files, recursive="true"))
+        self.assertEqual(data["done"], 2)
+        self.assertEqual(sum("error" in r for r in data["results"]), 1)
+        self.assertEqual(s._list_history("1")[1], 2)
+
+    def test_file_types(self):
+        pipe = self.files / "pipe"
+        os.mkfifo(pipe)
+        path = self.files / "normal"
+        path.touch()
+        link = self.files / "link"
+        link.symlink_to(path)
+        for recursive in ("true", "false"):
+            rows = self.finish(self.submit(self.files, recursive=recursive, timeout=1))["results"]
+            self.assertEqual([r["file"] for r in rows], [str(path)])
+        self.assertEqual(self.finish(self.submit(link))["done"], 1)
+        self.assertEqual(self.request("api", path=pipe)["code"], 400)
+
+    def test_duplicates(self):
+        def save(path, digest="a", algo="sha256", uid="1"):
+            s._save_history_one(dict(file=path, hash=digest, algo=algo), uid)
+        save("one")
+        save("one")
+        save("two", uid="2")
+        save("three", algo="blake3")
+        self.assertEqual(s._list_history("1", dup=True)[1], 0)
+        save("old")
+        save("old", "b")
+        save("failed")
+        save("failed", None)
+        save("two")
+        save("three")
+        save("four", "c")
+        save("five", "c")
+        with patch.object(s, "PER_PAGE", 1):
+            first, total = s._list_history("1", dup=True)
+            self.assertEqual(total, 2)
+            self.assertCountEqual([r["path"] for r in first], ["one", "two", "three"])
+            self.assertEqual(s._list_history("1", q="one", dup=True), (first, 1))
+            self.assertEqual(len(s._list_history("1", page=2, dup=True)[0]), 2)
+
+    def test_worker_config(self):
+        with patch.object(os, "cpu_count", return_value=16):
+            for raw, expected in [("2", 2), ("", 4), ("-1", 4), ("65", 4)]:
+                with patch.dict(os.environ, HASHFILE_MAX_WORKERS=raw):
+                    self.assertEqual(s._worker_limit(), expected)
+
+    def test_queue_and_cancel(self):
+        for n in range(15):
+            (self.files / str(n)).touch()
+        release = threading.Event()
+        started = threading.Event()
+        queued = threading.Event()
+        lock = threading.Lock()
+        submissions = []
+        active = 0
+        peak = 0
+
+        def blocked(path, algo, expected, timeout, task):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(active, peak)
+                if active == 2:
+                    started.set()
+            release.wait(5)
+            with lock:
+                active -= 1
+            return dict(file=path, algo=algo, hash="ok")
+
+        with s.concurrent.futures.ThreadPoolExecutor(2) as pool:
+            submit = pool.submit
+            def record(*args):
+                with lock:
+                    submissions.append(args[-1]["uid"])
+                    if len(submissions) == 8:
+                        queued.set()
+                return submit(*args)
+            with patch.multiple(s, _MAX_WORKERS=2, _hash_pool=pool, _hash_one=blocked), \
+                    patch.object(pool, "submit", record):
+                try:
+                    first = self.submit(self.files)
+                    self.assertTrue(started.wait(2))
+                    second = self.submit(self.files, uid="2")
+                    self.assertTrue(queued.wait(2))
+                    self.assertEqual(submissions.count("1"), 4)
+                    self.assertEqual(submissions.count("2"), 4)
+                    self.assertEqual(self.request("hash_cancel", id=second["id"])["code"], 404)
+                    self.request("hash_cancel", id=second["id"], uid="2")
+                    self.assertEqual(self.finish(second, uid="2")["status"], "cancelled")
+                finally:
+                    release.set()
+                self.assertEqual(self.finish(first)["done"], 15)
+                self.assertEqual(peak, 2)
+                self.assertEqual(s._list_history("2")[1], 0)
+
+    def test_idle_purge(self):
+        server = object.__new__(s.ThreadingUnixHTTPServer)
+        now = time.time()
+        proc = unittest.mock.Mock()
+        s._tasks.update(
+            old=dict(finished_at=now - s.TASK_TTL - 1),
+            recent=dict(finished_at=now),
+            stuck=dict(finished_at=None, created_at=now - s.TASK_MAX_AGE - 1,
+                       procs={proc}, procs_lock=threading.Lock()))
+        with patch.object(time, "monotonic", return_value=100):
+            server.service_actions()
+            self.assertEqual(list(s._tasks), ["recent"])
+            proc.kill.assert_called_once()
+            s._tasks["recent"]["finished_at"] = now - s.TASK_TTL - 1
+            server.service_actions()
+            self.assertIn("recent", s._tasks)
+        with patch.object(time, "monotonic", return_value=100 + s.PURGE_INTERVAL):
+            server.service_actions()
+            self.assertFalse(s._tasks)
+
+    def test_chunk_and_history(self):
+        path = self.files / "a\\b\nc"
+        path.write_bytes(b"abc")
+        with patch.object(s, "STATUS_CHUNK", 1):
+            task = self.submit(self.files, algo="sha256,sha256,md5")
+            first = self.finish(task)
+            self.assertTrue(first["more"])
+            tail = self.request("hash_status", id=task["id"], since=1)
+            self.assertFalse(tail["more"])
+            rows = first["results"] + tail["results"]
+            self.assertEqual({r["algo"] for r in rows}, {"md5", "sha256"})
+            for row in rows:
+                self.assertEqual(row["hash"], hashlib.new(row["algo"], b"abc").hexdigest())
+            self.assertEqual(s._list_history("1")[1], 2)
+
+    def test_cli_directory(self):
+        path = self.files / "a "
+        path.write_bytes(b"abc")
+        os.mkfifo(self.files / "pipe")
+        (self.files / "link").symlink_to(path)
+        target = self.root / "folder"
+        target.symlink_to(self.files)
+        out = subprocess.check_output(["bash", "app/server/hashcli", "-r", "-j", target],
+                                      timeout=5)
+        rows = json.loads(out)["results"]
+        self.assertEqual([r["file"] for r in rows], [str(target / "a ")])
+        self.assertEqual(rows[0]["hash"], hashlib.sha256(b"abc").hexdigest())
+
+    def test_cancel_running(self):
+        path = self.files / "file"
+        path.touch()
+        command = self.root / "slow"
+        command.write_text("#!/bin/sh\nexec sleep 10\n")
+        command.chmod(0o700)
+        with patch.dict(s.ALGO_CMDS, sha256=str(command)):
+            tasks = [self.submit(path, timeout=0) for _ in range(3)]
+            try:
+                self.assertEqual(self.request("api", path=path)["code"], 429)
+                end = time.monotonic() + 2
+                while not tasks[0]["procs"] and time.monotonic() < end:
+                    time.sleep(.01)
+                procs = list(tasks[0]["procs"])
+                self.assertTrue(procs)
+            finally:
+                for task in tasks:
+                    self.request("hash_cancel", id=task["id"])
+                for task in tasks:
+                    self.assertEqual(self.finish(task)["status"], "cancelled")
+            self.assertTrue(all(p.poll() is not None for p in procs))
