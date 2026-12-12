@@ -64,7 +64,8 @@ app/
     server.py         # ThreadingUnixHTTPServer — 提供 www/ 静态文件、/api/hash 异步任务、/api/history、/api/convert-path 及 /api/user-access
     hashcli           # 独立 Bash CLI 工具（算法与校验逻辑同 server.py，但无超时、
                       # 无并行、无历史；不经网关，也不做 uid 隔离）
-    bin/b3sum         # 打包的 BLAKE3 静态二进制（x86_64，经 Git LFS 管理）
+    bin/b3sum         # x86_64 静态二进制（Git LFS）
+    bin/b3sum-aarch64 # ARM64 静态二进制（Git LFS，scripts/build-b3sum-arm64.sh 构建）
 ```
 
 ## 关键设计要点
@@ -82,8 +83,8 @@ app/
   读连接仍是每次请求新建并 `closing()` 包好。
 - **打包** — 用 fnOS 开发者工具 `fnpack build` 构建 `.fpk`，工具不在本仓库中。
   只出标准版（`run-as: package`）。`.gitignore` 已排除 `*.fpk`。
-  注意 `app/server/bin/b3sum` 经 Git LFS 管理：打包前确认它是真实 ELF 而不是
-  ~130 字节的 LFS 指针文本（`file app/server/bin/b3sum`），否则 BLAKE3 在装机后不可用。
+  注意 `app/server/bin/b3sum*` 经 Git LFS 管理：打包前确认两者均为对应架构的可执行 ELF 而不是
+  ~130 字节的 LFS 指针文本（`file app/server/bin/b3sum*`），否则 BLAKE3 在装机后不可用。
 - **无 TCP 端口** — 服务器只监听 Unix Socket（`${TRIM_APPDEST}/app.sock`），不对外暴露 TCP 端口。
 - **文件类型右键集成** — 在 `app/ui/config` 加 `fileTypes` 数组即可在文件管理器里启用
   "用 HashFile 打开"（带 `?path=` 进入，`app.js` 会自动开算）。**当前没有配置这个键**，

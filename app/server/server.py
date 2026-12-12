@@ -2,6 +2,7 @@
 """HashFile web server — serves static UI and /api/hash endpoint."""
 
 import os
+import platform
 import stat
 import json
 import time
@@ -47,12 +48,23 @@ NO_PERMISSION = "无读取权限，请先至应用设置内添加文件夹读取
 # 前四项委托给系统 coreutils 的 *sum 命令（PATH 查找）；
 # blake3 无对应系统命令，故打包静态 b3sum 二进制并以绝对路径引用，
 # 这样 compute_hashes 无需区分命令式/绝对路径，二者对 Popen 等价。
+def _b3sum_path():
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        name = "b3sum"
+    elif arch in ("aarch64", "arm64"):
+        name = "b3sum-aarch64"
+    else:
+        name = "b3sum-" + arch
+    return os.path.join(_SERVER_DIR, "bin", name)
+
+
 ALGO_CMDS = {
     "sha256": "sha256sum",
     "md5":    "md5sum",
     "sha1":   "sha1sum",
     "sha512": "sha512sum",
-    "blake3": os.path.join(_SERVER_DIR, "bin", "b3sum"),
+    "blake3": _b3sum_path(),
 }
 
 
