@@ -55,6 +55,32 @@ class HashTests(unittest.TestCase):
         self.assertIsNone(task["error"])
         return self.request("hash_status", uid=uid, id=task["id"])
 
+    def test_b3sum_arch(self):
+        for arch, name in (("x86_64", "b3sum"), ("aarch64", "b3sum-aarch64"),
+                           ("arm64", "b3sum-aarch64")):
+            with self.subTest(arch=arch), patch("platform.machine", return_value=arch):
+                self.assertEqual(Path(s._b3sum_path()).name, name)
+
+    def test_bundled_b3sum(self):
+        for name, machine in (("b3sum", 62), ("b3sum-aarch64", 183)):
+            with self.subTest(name=name):
+                binary = Path(s.__file__).parent / "bin" / name
+                self.assertTrue(os.access(binary, os.X_OK), binary)
+                with binary.open("rb") as stream:
+                    header = stream.read(20)
+                self.assertEqual(header[:6], b"\x7fELF\x02\x01")  # ELF64, little endian
+                self.assertEqual(int.from_bytes(header[18:20], "little"), machine)
+
+    def test_blake3(self):
+        path = self.files / "abc"
+        path.write_bytes(b"abc")
+        expected = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        result = self.finish(self.submit(path, algo="blake3"))["results"][0]
+        self.assertEqual(result["hash"], expected)
+        cli = Path(s.__file__).with_name("hashcli")
+        output = subprocess.check_output(["bash", cli, "-a", "blake3", "-j", path])
+        self.assertEqual(json.loads(output)["results"][0]["hash"], expected)
+
     def test_space(self):
         (self.files / "a").write_bytes(b"one")
         path = self.files / "a "

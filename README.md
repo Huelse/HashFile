@@ -32,6 +32,28 @@
 python3 -m unittest discover -s tests -v
 ```
 
+## 架构与打包
+
+同一个安装包支持 x86_64 和 ARM64。服务端和 CLI 按架构选择 `app/server/bin/b3sum`（x86_64）或 `app/server/bin/b3sum-aarch64`（ARM64）。两者均通过 Git LFS 管理。32 位 ARM 不在支持范围内。
+
+在项目根目录打包前，确认两个文件均为对应架构的可执行 ELF，避免将 LFS 指针打入安装包。
+
+```sh
+git lfs pull
+file app/server/bin/b3sum*
+fnpack build
+```
+
+升级 BLAKE3 时，从 [官方发布页](https://github.com/BLAKE3-team/BLAKE3/releases) 更新 Linux x64 版本并保留执行权限。将 `scripts/build-b3sum-arm64.sh` 中的 `version` 同步到相同版本，在装有 Docker 的 x86_64 Linux 主机运行以下命令。
+
+```sh
+bash scripts/build-b3sum-arm64.sh
+```
+
+默认镜像为 `rust:1.93.1-slim-bookworm`。若拉取缓慢，可使用 `BUILD_IMAGE=eclipse-temurin:17-jre-noble bash scripts/build-b3sum-arm64.sh`，脚本会在容器内安装 Rust 1.93.1。
+
+脚本从 crates.io 获取锁定版本的 b3sum，交叉编译为 ARM64 musl 静态程序。通过 QEMU 校验版本及 `abc` 的 BLAKE3 摘要后才更新 ARM64 文件。日常打包和 NAS 运行无需 Docker。
+
 ## 维护飞牛前端 SDK
 
 `@trimjs/web-app` 的版本固定在 `package.json` 中。仓库和安装包都包含生成的 `app/www/vendor/trim-web-app.js`，日常打包和 NAS 运行无需 Node.js 或 npm。

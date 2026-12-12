@@ -14,6 +14,13 @@ JSON=false
 # 脚本所在目录，用于定位打包进 bin/ 的 b3sum 二进制
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64|amd64) B3SUM=b3sum ;;
+    aarch64|arm64) B3SUM=b3sum-aarch64 ;;
+    *) B3SUM="b3sum-$ARCH" ;;
+esac
+
 # 单个复用的临时文件，用于把子进程的 stderr 与 stdout 分开收集。
 # 每算一个文件新建一个临时文件在大目录下开销可观，故只建一次。
 ERR_TMP="$(mktemp "${TMPDIR:-/tmp}/hashcli.XXXXXX")"
@@ -76,7 +83,7 @@ hash_cmd() {
         md5)    echo "md5sum"    ;;
         sha1)   echo "sha1sum"   ;;
         sha512) echo "sha512sum" ;;
-        blake3) echo "${SCRIPT_DIR}/bin/b3sum" ;;
+        blake3) echo "${SCRIPT_DIR}/bin/${B3SUM}" ;;
         *)      echo ""          ;;
     esac
 }
