@@ -427,14 +427,25 @@ body.has-sdk .btn-open { display: inline-block; }
 }
 .btn-copy:hover:not(:disabled),
 .btn-open:hover:not(:disabled) { border-color: var(--primary); color: var(--primary); }
-.btn-copy:disabled { opacity: .6; }
+.btn-copy:disabled { opacity: .6; cursor: not-allowed; }
+.btn-copy.is-loading::before {
+  content: '';
+  display: inline-block;
+  width: 10px; height: 10px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border: 2px solid var(--border);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin .65s linear infinite;
+}
 /* 间距只在「打开目录」真的显示时才需要：它被隐藏时相邻选择器仍然成立，
    不加 has-sdk 限定会给剩下那个按钮留一段无来由的左边距 */
 body.has-sdk .col-action button + button { margin-left: 6px; }
 
-/* History button — no border */
-#history-btn { border-color: transparent; }
-#history-btn:hover { border-color: transparent; }
+/* History / tasks buttons — no border */
+#history-btn, #tasks-btn { border-color: transparent; }
+#history-btn:hover, #tasks-btn:hover { border-color: transparent; }
 
 /* Modal */
 .modal-overlay {
@@ -586,7 +597,16 @@ body.has-sdk .hist-table .ht-action button + button { margin-left: 6px; }
   border-color: var(--fail);
   color: var(--fail);
 }
-.acc-hint { color: var(--muted); font-size: .75rem; line-height: 1.5; }
+.acc-hint, .task-hint { color: var(--muted); font-size: .75rem; line-height: 1.5; }
+
+/* 当前任务 */
+.task-table .ht-path { max-width: 260px; }
+.task-state { white-space: nowrap; font-size: .75rem; }
+.ts-running    { color: var(--primary); }
+.ts-cancelling { color: #b45309; }
+.ts-done       { color: var(--ok); }
+.ts-cancelled  { color: var(--muted); }
+.ts-error      { color: var(--fail); }
 
 .ht-copy { cursor: pointer; transition: color .1s; }
 .ht-copy:hover { color: var(--primary); }
