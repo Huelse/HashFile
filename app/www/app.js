@@ -73,18 +73,18 @@ function sendCancel(id) {
   fetch('api/hash?id=' + id, { method: 'DELETE' }).catch(() => {});
 }
 
-function setAbortBusy(busy) {
-  abortBtn.disabled = busy;
-  abortBtn.classList.toggle('is-loading', busy);
-  abortBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
-  abortBtn.textContent = busy ? '正在中止…' : '中止';
+function setAbortBusy(btn, busy) {
+  btn.disabled = busy;
+  btn.classList.toggle('is-loading', busy);
+  btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  btn.textContent = busy ? '正在中止…' : '中止';
 }
 
 abortBtn.addEventListener('click', () => {
   // 点击后按钮立即进入 loading 且 disabled，浏览器不会再派发第二次 click
   if (!activeController || cancelRequested || abortBtn.disabled) return;
   cancelRequested = true;
-  setAbortBusy(true);
+  setAbortBusy(abortBtn, true);
   loadingText.textContent = '正在中止，请稍候…';
   // 任务 id 尚未返回时只挂起取消，run() 拿到 id 后立即补发，
   // 避免服务端任务成为无人认领、无法取消的孤儿
@@ -807,6 +807,145 @@ function renderPager(page, pages) {
   if (page < pages) historyPager.querySelector('#pg-next').addEventListener('click', () => { _hPage = page + 1; loadHistory(); });
 }
 
+// ── 当前任务 ────────────────────────────────────────────────
+// 服务端 _tasks 里当前 uid 的任务池快照；不区分提交它的页面，刷新前的任务
+// 也能看到。弹窗打开期间每 1.2s 刷新一次，进行中的任务可以逐项中止。
+const tasksBtn     = $('tasks-btn');
+const tasksOverlay = $('tasks-overlay');
+const tasksList    = $('tasks-list');
+const tasksClose   = $('tasks-close');
+
+let tasksSeq = 0;
+let tasksTimer = null;
+let tasksSig = '';
+const tasksAborting = new Set();  // 本页点了中止、还没被列表证实为终态的任务
+
+tasksBtn.addEventListener('click', openTasks);
+tasksClose.addEventListener('click', closeTasks);
+tasksOverlay.addEventListener('click', e => { if (e.target === tasksOverlay) closeTasks(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !tasksOverlay.hidden) closeTasks(); });
+tasksList.addEventListener('click', e => {
+  const btn = e.target.closest('.task-abort');
+  if (btn && !btn.disabled) abortListedTask(btn, btn.dataset.taskId);
+});
+
+function openTasks() {
+  tasksOverlay.hidden = false;
+  tasksList.innerHTML = '<p class="hist-empty">加载中…</p>';
+  tasksSig = '';
+  loadTasks();
+}
+
+function closeTasks() {
+  tasksOverlay.hidden = true;
+  tasksSeq++;                // 丢弃在途响应，也让它的下一轮定时器不再排队
+  clearTimeout(tasksTimer);
+  tasksTimer = null;
+}
+
+async function loadTasks() {
+  const seq = ++tasksSeq;
+  clearTimeout(tasksTimer);
+  tasksTimer = null;
+  let data = null;
+  try {
+    const res = await fetch('api/hash/tasks');
+    data = await res.json();
+  } catch { /* 下面按失败处理 */ }
+  if (seq !== tasksSeq || tasksOverlay.hidden) return;
+  if (!data || !data.success) {
+    tasksList.innerHTML = '<p class="hist-empty">加载失败</p>';
+    tasksSig = '';
+  } else {
+    const sig = JSON.stringify(data.tasks);
+    if (sig !== tasksSig) {   // 没变化就不重建 DOM，避免打断点按钮的点击
+      tasksSig = sig;
+      renderTasks(data.tasks);
+    }
+  }
+  tasksTimer = setTimeout(loadTasks, 1200);
+}
+
+function taskState(t) {
+  if (t.status === 'running' && (t.cancelling || tasksAborting.has(t.id))) return 'cancelling';
+  return t.status;
+}
+
+const TASK_STATE_LABEL = {
+  running: '进行中', cancelling: '正在中止…', done: '已完成',
+  cancelled: '已中止', error: '出错',
+};
+
+function fmtTaskTime(sec) {
+  if (!sec) return '—';
+  const d = new Date(sec * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
+       + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function renderTasks(tasks) {
+  if (tasks.length === 0) {
+    tasksList.innerHTML = '<p class="hist-empty">暂无当前任务</p>';
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'hist-table task-table';
+  table.innerHTML = `<thead><tr>
+    <th>文件</th><th>算法</th><th>进度</th><th>状态</th><th>创建时间</th><th>操作</th>
+  </tr></thead><tbody></tbody>`;
+  const tbody = table.querySelector('tbody');
+
+  for (const t of tasks) {
+    if (t.status !== 'running') tasksAborting.delete(t.id);
+    const st = taskState(t);
+    const cancelling = st === 'cancelling';
+    const progress = t.total == null
+      ? (t.status === 'running' ? '扫描中…' : '—')
+      : `${t.done}/${t.total}`;
+    const algos = (t.algos || []).map(fmtAlgo).join(', ') || '—';
+    const abort = t.status === 'running'
+      ? `<button class="btn-copy task-abort${cancelling ? ' is-loading' : ''}"
+           data-task-id="${esc(t.id)}"${cancelling ? ' disabled aria-busy="true"' : ''}>
+           ${cancelling ? '正在中止…' : '中止'}</button>`
+      : '';
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td class="ht-path" title="${esc(t.path)}">${esc(baseName(t.path))}</td>
+      <td class="ht-algo">${esc(algos)}</td>
+      <td class="ht-time">${esc(progress)}</td>
+      <td class="ht-time"><span class="task-state ts-${esc(st)}">${esc(TASK_STATE_LABEL[st] || st)}</span></td>
+      <td class="ht-time">${esc(fmtTaskTime(t.created_at))}</td>
+      <td class="ht-action">${abort}</td>`;
+    tbody.appendChild(tr);
+  }
+
+  tasksList.innerHTML = '';
+  tasksList.appendChild(table);
+}
+
+async function abortListedTask(btn, id) {
+  if (tasksAborting.has(id)) return;
+  tasksAborting.add(id);
+  setAbortBusy(btn, true);
+  let err = '';
+  try {
+    const res = await fetch('api/hash?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    const d = await res.json();
+    if (!d.success) err = d.error || '中止失败';
+  } catch { err = '中止失败'; }
+  if (err) {
+    tasksAborting.delete(id);
+    if (btn.isConnected) {
+      setAbortBusy(btn, false);
+      btn.textContent = err;
+      setTimeout(() => { if (btn.isConnected) btn.textContent = '中止'; }, 1500);
+    }
+    return;
+  }
+  if (!tasksOverlay.hidden) loadTasks();
+}
+
 
 // ── State ────────────────────────────────────────────────────
 function mergeResults(newResults) {
@@ -1084,5 +1223,5 @@ function setLoading(v)  {
   submitBtn.disabled = v;
   abortBtn.hidden = !v;
   if (v) loadingText.textContent = '计算中，请稍候…';
-  setAbortBusy(false);  // 新一轮开始或上一轮结束时都恢复按钮初始态
+  setAbortBusy(abortBtn, false);  // 新一轮开始或上一轮结束时都恢复按钮初始态
 }

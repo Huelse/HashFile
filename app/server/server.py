@@ -746,6 +746,8 @@ class HashHandler(SimpleHTTPRequestHandler):
             self._handle_api(parsed)
         elif parsed.path == "/api/hash/status":
             self._handle_hash_status(parsed)
+        elif parsed.path == "/api/hash/tasks":
+            self._handle_hash_tasks(parsed)
         elif parsed.path == "/api/history":
             self._handle_history_list(parsed)
         elif parsed.path == "/api/convert-path":
@@ -810,6 +812,7 @@ class HashHandler(SimpleHTTPRequestHandler):
             "id": uuid.uuid4().hex,
             "uid": uid,
             "path": path,
+            "algos": algos,          # 「当前任务」列表展示用
             "status": "running",
             "cancelled": False,
             "procs": set(),          # 正在运行的 *sum 子进程集合，取消时 kill 全部
@@ -870,6 +873,30 @@ class HashHandler(SimpleHTTPRequestHandler):
         elif task["status"] == "error":
             resp["error"] = task["error"]
         self._json(resp)
+
+    def _handle_hash_tasks(self, parsed):
+        """当前 uid 的任务池快照，供「当前任务」弹窗展示。
+
+        只回列表所需字段（不带 results / procs）；只查自己的任务，
+        未登录身份（uid 为空）时也只有 uid 为空的任务，不会看到别人的。"""
+        _purge_tasks()
+        uid = self._uid()
+        with _tasks_lock:
+            tasks = [{
+                "id": t["id"],
+                "path": t["path"],
+                "algos": t.get("algos") or [],
+                "status": t["status"],
+                # 已请求取消但任务线程还没跑完：前端显示「正在中止…」并禁用按钮
+                "cancelling": bool(t["cancelled"] and t["status"] == "running"),
+                "done": t["done"],
+                "total": t["total"],
+                "created_at": t["created_at"],
+                "finished_at": t["finished_at"],
+            } for t in _tasks.values() if t["uid"] == uid]
+        # 进行中的排前面，同状态内新建的排前面
+        tasks.sort(key=lambda t: (t["status"] != "running", -t["created_at"]))
+        self._json({"success": True, "tasks": tasks})
 
     def _handle_hash_cancel(self, parsed):
         task = self._get_task(parsed)

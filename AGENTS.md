@@ -72,7 +72,7 @@ app/
 
 - **无构建步骤** — 前端为纯 HTML/JS/CSS，不使用任何打包工具。
 - **哈希计算** 委托给系统命令（`sha256sum`、`md5sum` 等）执行：服务器用 `subprocess.Popen`（句柄挂在任务上，取消时可 kill），Bash CLI 直接调用。`timeout` 参数是单个文件的哈希超时，不是总时长。**解析输出时必须剥掉行首的 `\`**——文件名含 `\` 或换行时 GNU `*sum` 会转义文件名并给整行加这个前缀，不处理的话哈希值会多带一个反斜杠并入库。
-- **API 为异步任务模式** — fnOS 统一网关对代理请求有约 5 分钟固定超时（应用端不可配置），大文件同步计算会被 504 掐断。`GET /api/hash`（参数：`path`、`algo` 逗号分隔或 `all`、`recursive`、`expected`、`timeout`）提交任务并立即返回 `task` id；`GET /api/hash/status?id=` 轮询进度（`done`/`total`）与结果；`DELETE /api/hash?id=` 取消并杀掉哈希子进程。任务按 uid 隔离，结束后保留 1 小时（`TASK_TTL`）；未结束的任务按 `TASK_MAX_AGE`（24h）强制回收，否则 `timeout=0` 的任务会永远占着线程与内存。每个 uid 最多 `MAX_TASKS_PER_UID`（3）个并发任务，超出返回 **429**。
+- **API 为异步任务模式** — fnOS 统一网关对代理请求有约 5 分钟固定超时（应用端不可配置），大文件同步计算会被 504 掐断。`GET /api/hash`（参数：`path`、`algo` 逗号分隔或 `all`、`recursive`、`expected`、`timeout`）提交任务并立即返回 `task` id；`GET /api/hash/status?id=` 轮询进度（`done`/`total`）与结果；`DELETE /api/hash?id=` 取消并杀掉哈希子进程；`GET /api/hash/tasks` 返回当前 uid 的任务池摘要（`id/path/algos/status/cancelling/done/total/created_at/finished_at`，不含 `results`），供历史记录右侧的「当前任务」弹窗轮询展示并逐项中止（`cancelling` = 已请求取消但任务线程尚未收尾，前端显示「正在中止…」并禁用按钮）。任务按 uid 隔离，结束后保留 1 小时（`TASK_TTL`）；未结束的任务按 `TASK_MAX_AGE`（24h）强制回收，否则 `timeout=0` 的任务会永远占着线程与内存。每个 uid 最多 `MAX_TASKS_PER_UID`（3）个并发任务，超出返回 **429**。
 - **取消必须原子** — 取消/超龄回收统一走 `_cancel_task()`：在同一把 `procs_lock` 里置 `cancelled` 并 kill `procs`。`_hash_one` 也在该锁里「检查 cancelled → 把刚 Popen 的子进程加进 procs」，不能先在锁外判空就返回——否则会漏掉正在登记的那台 `*sum`，取消后它继续占满 CPU，任务线程还会卡在 `wait(running)`、永远停在 running。SIGTERM/SIGINT 时先 `_cancel_all_tasks()` 再退出，避免 `cmd/main stop` 只杀父进程留下的孤儿 `*sum`。
 - **前端状态** 在 `app.js` 中使用 `Map<filePath, Map<algo, result>>` 存储；多次计算的结果会合并而非替换。
 - **历史落库** — SQLite（`${DATA_DIR}/data.db`，`DATA_DIR` 可用环境变量覆盖）。计算过程中

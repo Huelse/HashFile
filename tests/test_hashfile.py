@@ -326,3 +326,48 @@ class HashTests(unittest.TestCase):
             self.assertEqual(reply.get("success"), True)
             self.assertEqual(task["status"], "cancelled")
             self.assertTrue(all(p.poll() is not None for p in task["procs"] or ()))
+
+    def test_task_pool_listing(self):
+        path = self.files / "file"
+        path.write_bytes(b"abc")
+        task = self.submit(path, algo="sha256,md5")
+        self.finish(task)
+
+        reply = self.request("hash_tasks")
+        self.assertTrue(reply["success"])
+        self.assertEqual(len(reply["tasks"]), 1)
+        row = reply["tasks"][0]
+        self.assertEqual(row["id"], task["id"])
+        self.assertEqual(row["path"], str(path))
+        self.assertEqual(row["algos"], ["sha256", "md5"])
+        self.assertEqual(row["status"], "done")
+        self.assertEqual((row["done"], row["total"]), (2, 2))
+        self.assertIsInstance(row["created_at"], float)
+        self.assertIsNotNone(row["finished_at"])
+        self.assertFalse(row["cancelling"])
+        # 列表只回摘要，不带任务的结果列表与进程句柄
+        self.assertNotIn("results", row)
+        self.assertNotIn("procs", row)
+
+        # 任务池按 uid 隔离：别的用户看不到这个任务
+        self.assertEqual(self.request("hash_tasks", uid="2")["tasks"], [])
+
+    def test_task_pool_cancelling_flag(self):
+        now = time.time()
+        base = {"uid": "1", "path": "/x", "algos": ["sha256"], "done": 0,
+                "total": 1, "created_at": now, "finished_at": None}
+        s._tasks["cancelling"] = dict(
+            base, id="cancelling", status="running", cancelled=True)
+        s._tasks["running"] = dict(
+            base, id="running", status="running", cancelled=False, created_at=now + 1)
+        s._tasks["done"] = dict(
+            base, id="done", status="done", cancelled=True,
+            finished_at=now, created_at=now - 1)
+
+        rows = self.request("hash_tasks")["tasks"]
+        # 进行中的排前面，同状态内新的排前面
+        self.assertEqual([r["id"] for r in rows], ["running", "cancelling", "done"])
+        by_id = {r["id"]: r for r in rows}
+        self.assertFalse(by_id["running"]["cancelling"])
+        self.assertTrue(by_id["cancelling"]["cancelling"])
+        self.assertFalse(by_id["done"]["cancelling"])

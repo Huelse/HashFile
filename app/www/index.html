@@ -76,6 +76,7 @@
         <button id="abort-btn" class="btn-danger" hidden>中止</button>
         <button id="clear-btn" class="btn-ghost">清空结果</button>
         <button id="history-btn" class="btn-ghost">历史记录</button>
+        <button id="tasks-btn" class="btn-ghost">当前任务</button>
       </div>
     </section>
 
@@ -126,6 +127,20 @@
       </div>
       <div class="modal-body" id="history-list"></div>
       <div class="modal-footer" id="history-pager"></div>
+    </div>
+  </div>
+
+  <!-- 当前任务 Modal -->
+  <div id="tasks-overlay" class="modal-overlay" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="tasks-title">
+      <div class="modal-header">
+        <h2 id="tasks-title">当前任务</h2>
+        <button id="tasks-close" class="btn-icon" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" id="tasks-list"></div>
+      <div class="modal-footer">
+        <span class="task-hint">仅显示你本人当前的任务池；已结束的任务保留 1 小时。</span>
+      </div>
     </div>
   </div>
 
