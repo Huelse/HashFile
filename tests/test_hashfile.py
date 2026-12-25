@@ -371,3 +371,17 @@ class HashTests(unittest.TestCase):
         self.assertFalse(by_id["running"]["cancelling"])
         self.assertTrue(by_id["cancelling"]["cancelling"])
         self.assertFalse(by_id["done"]["cancelling"])
+
+    def test_default_timeout_ten_minutes(self):
+        path = self.files / "file"
+        path.touch()
+        with patch.object(s.threading, "Thread") as thread_cls:
+            reply = self.request("api", path=str(path), algo="sha256")
+            self.assertEqual(reply["code"], 202)
+            # _run_hash_task 的 args：task, path, algos, recursive, expected, sub_timeout
+            self.assertEqual(thread_cls.call_args.kwargs["args"][5], 600)
+            thread_cls.return_value.start.assert_called_once()
+        html = (Path(s.__file__).resolve().parent.parent
+                / "www" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="600" selected>10 分钟</option>', html)
+        self.assertNotIn('<option value="60" selected>', html)
