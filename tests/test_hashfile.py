@@ -276,8 +276,11 @@ class HashTests(unittest.TestCase):
         registered = threading.Event()  # worker 已通过 cancelled 检查，正持锁 add
         release = threading.Event()
 
+        spawned = []
+
         class PausingSet(set):
             def add(self, item):
+                spawned.append(item)
                 registered.set()
                 release.wait(2)     # 放大「检查完、还没登记」窗口
                 super().add(item)
@@ -325,7 +328,8 @@ class HashTests(unittest.TestCase):
                 self.fail("取消后又登记进来的 sha256sum 一直活着，任务卡在 running")
             self.assertEqual(reply.get("success"), True)
             self.assertEqual(task["status"], "cancelled")
-            self.assertTrue(all(p.poll() is not None for p in task["procs"] or ()))
+            self.assertTrue(spawned)
+            self.assertTrue(all(p.poll() is not None for p in spawned))
 
     def test_task_pool_listing(self):
         path = self.files / "file"
@@ -385,3 +389,25 @@ class HashTests(unittest.TestCase):
                 / "www" / "index.html").read_text(encoding="utf-8")
         self.assertIn('<option value="600" selected>10 分钟</option>', html)
         self.assertNotIn('<option value="60" selected>', html)
+
+    def test_stop_prevents_late_registration(self):
+        path = self.files / "file"
+        path.touch()
+        with patch.object(s, "_stopping", False), patch.object(s.threading, "Thread") as thread:
+            task = self.submit(path)
+            self.assertFalse(self.request("hash_status", id=task["id"])["cancelling"])
+            s._cancel_all_tasks()
+            self.assertTrue(self.request("hash_status", id=task["id"])["cancelling"])
+            self.assertEqual(self.request("api", path=path)["code"], 503)
+            thread.assert_called_once()
+
+    def test_cancel_retry_after_completion(self):
+        path = self.files / "file"
+        path.touch()
+        task = self.submit(path)
+        self.finish(task)
+        for _ in range(2):
+            self.assertTrue(self.request("hash_cancel", id=task["id"])["success"])
+        status = self.request("hash_status", id=task["id"])
+        self.assertEqual(status["status"], "done")
+        self.assertFalse(status["cancelling"])

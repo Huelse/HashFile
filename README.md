@@ -32,6 +32,7 @@
 
 ```sh
 python3 -m unittest discover -s tests -v
+node tests/test_cancel.js
 ```
 
 ## 架构与打包
