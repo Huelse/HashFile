@@ -42,6 +42,8 @@ const state = new Map();
 let activeController = null;
 let currentTaskId = null;
 let cancelRequested = false;
+let abortFallbackTimer = null;
+const ABORT_CONFIRM_TIMEOUT = 10000;  // 点「中止」后等服务端确认的上限
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -71,16 +73,28 @@ function sendCancel(id) {
   fetch('api/hash?id=' + id, { method: 'DELETE' }).catch(() => {});
 }
 
+function setAbortBusy(busy) {
+  abortBtn.disabled = busy;
+  abortBtn.classList.toggle('is-loading', busy);
+  abortBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  abortBtn.textContent = busy ? '正在中止…' : '中止';
+}
+
 abortBtn.addEventListener('click', () => {
-  if (!cancelRequested) {
-    cancelRequested = true;
-    // 任务 id 尚未返回时只挂起取消，run() 拿到 id 后立即补发，
-    // 避免服务端任务成为无人认领、无法取消的孤儿
-    if (currentTaskId) sendCancel(currentTaskId);
-  } else if (activeController) {
-    // 第二次点击：取消未生效（如服务端卡住）时强制断开客户端轮询
-    activeController.abort();
-  }
+  // 点击后按钮立即进入 loading 且 disabled，浏览器不会再派发第二次 click
+  if (!activeController || cancelRequested || abortBtn.disabled) return;
+  cancelRequested = true;
+  setAbortBusy(true);
+  loadingText.textContent = '正在中止，请稍候…';
+  // 任务 id 尚未返回时只挂起取消，run() 拿到 id 后立即补发，
+  // 避免服务端任务成为无人认领、无法取消的孤儿
+  if (currentTaskId) sendCancel(currentTaskId);
+  // 服务端一直不确认（DELETE 丢失、旧版卡住）时不能让按钮永久停在 loading：
+  // 到点主动断开轮询，这原本是「第二次点击」的兜底职责。
+  abortFallbackTimer = setTimeout(() => {
+    abortFallbackTimer = null;
+    if (activeController) activeController.abort();
+  }, ABORT_CONFIRM_TIMEOUT);
 });
 
 // ── Submit ──────────────────────────────────────────────────
@@ -131,11 +145,14 @@ async function run() {
     }
   } catch (e) {
     if (e.name === 'AbortError') {
-      showError('已中止计算');
+      showError('等待中止超时，已断开轮询；服务端可能仍在计算');
     } else {
       showError('网络请求失败：' + e.message);
     }
   } finally {
+    clearTimeout(abortFallbackTimer);
+    abortFallbackTimer = null;
+    cancelRequested = false;
     currentTaskId = null;
     activeController = null;
     setLoading(false);
@@ -168,7 +185,7 @@ async function pollTask(id, signal, onProgress) {
       have += d.results.length;
       if (onProgress) onProgress(d.results);
     }
-    if (d.total > 1) loadingText.textContent = `计算中（${d.done}/${d.total}），请稍候…`;
+    if (d.total > 1 && !cancelRequested) loadingText.textContent = `计算中（${d.done}/${d.total}），请稍候…`;
     // 服务端单次最多回 STATUS_CHUNK 条；还有积压就立刻续拉。这个判断必须排在
     // 终态判断之前，否则任务已 done 时会漏掉尾部未取的分片
     if (d.more) { delay = 0; continue; }
@@ -1067,4 +1084,5 @@ function setLoading(v)  {
   submitBtn.disabled = v;
   abortBtn.hidden = !v;
   if (v) loadingText.textContent = '计算中，请稍候…';
+  setAbortBusy(false);  // 新一轮开始或上一轮结束时都恢复按钮初始态
 }
