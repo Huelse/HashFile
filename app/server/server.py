@@ -4,6 +4,7 @@
 import os
 import platform
 import stat
+import signal
 import json
 import time
 import uuid
@@ -247,17 +248,42 @@ MAX_TASKS_PER_UID = 3
 STATUS_CHUNK = 500
 
 
-def _kill_task_procs(task):
-    """杀掉任务当前在跑的所有哈希子进程。取消与超龄回收共用。"""
-    procs = task["procs"]
-    if not procs:
-        return
+def _cancel_task(task):
+    """置取消标记并杀掉任务当前在跑的所有哈希子进程。取消与超龄回收共用。
+
+    置标记与取 procs 必须在 procs_lock 里完成：_hash_one 正是在同一把锁里
+    「检查 cancelled → 把刚 Popen 的子进程登记进 procs」。早先这里先在锁外读
+    procs，为空就直接返回，于是存在这样的窗口——worker 刚检查完 cancelled
+    为 False（还持着锁），取消方看到空集合没等锁就走了，worker 随后把子进程
+    加进去；compute_hashes 的 finally 再一次看到空集合后卡在 wait(running)，
+    这台 *sum 从此无人 kill，永远占着 CPU，任务也永远停在 running。
+    """
     with task["procs_lock"]:
+        task["cancelled"] = True
+        procs = task["procs"]
+        if not procs:
+            return
         for proc in list(procs):
             try:
                 proc.kill()
             except Exception:
                 pass
+
+
+def _cancel_all_tasks():
+    """进程退出前杀掉全部任务的 *sum 子进程。
+
+    cmd/main stop 只给 server 的 pid 发 SIGTERM；默认的 SIGTERM 处理会立刻
+    结束进程，已经 Popen 的 *sum 会变成孤儿继续跑满 CPU。收到 SIGTERM 后
+    先走这里再退出（见 __main__ 里的信号处理）。
+    """
+    with _tasks_lock:
+        tasks = list(_tasks.values())
+    for task in tasks:
+        try:
+            _cancel_task(task)
+        except Exception:
+            traceback.print_exc()
 
 
 def _purge_tasks():
@@ -271,8 +297,7 @@ def _purge_tasks():
             elif now - t["created_at"] > TASK_MAX_AGE:
                 # 卡死的任务：先标记取消并杀子进程，工作线程才能退出，
                 # 否则删掉字典项也只是让它变成无人认领的常驻线程
-                t["cancelled"] = True
-                _kill_task_procs(t)
+                _cancel_task(t)
                 stale.append(tid)
         for tid in stale:
             del _tasks[tid]
@@ -374,8 +399,7 @@ def compute_hashes(path, algos, recursive, expected, sub_timeout=None, task=None
         # 后，_run_hash_task 才能安全释放 procs。
         if pending:
             if task is not None:
-                task["cancelled"] = True
-                _kill_task_procs(task)
+                _cancel_task(task)
             running = [future for future in pending if not future.cancel()]
             if running:
                 concurrent.futures.wait(running)
@@ -851,8 +875,7 @@ class HashHandler(SimpleHTTPRequestHandler):
         task = self._get_task(parsed)
         if not task:
             return self._json({"success": False, "error": "任务不存在或已过期"}, 404)
-        task["cancelled"] = True
-        _kill_task_procs(task)
+        _cancel_task(task)
         self._json({"success": True})
 
     def _json(self, data, status=200):
@@ -967,5 +990,17 @@ if __name__ == "__main__":
         os.makedirs(socket_dir, exist_ok=True)
 
     server = ThreadingUnixHTTPServer(SOCKET_PATH, HashHandler)
+
+    def _on_term(signum, frame):
+        # shutdown() 会等 serve_forever 退出，不能在 serve_forever 所在线程里
+        # 直接调，交给辅助线程；主线程返回后 serve_forever 在 0.5s 内退出。
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
     print(f"HashFile gateway socket at {SOCKET_PATH}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        _cancel_all_tasks()
+        server.server_close()
