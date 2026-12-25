@@ -804,7 +804,7 @@ class HashHandler(SimpleHTTPRequestHandler):
             if not algos:
                 return self._json({"success": False, "error": f"No valid algorithm: {algo_param}"}, 400)
 
-        raw_timeout = _int_param(qs, "timeout", 60)
+        raw_timeout = _int_param(qs, "timeout", 600)
         sub_timeout = raw_timeout if raw_timeout > 0 else None
 
         uid = self._uid()
