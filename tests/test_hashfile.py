@@ -258,3 +258,71 @@ class HashTests(unittest.TestCase):
                 for task in tasks:
                     self.assertEqual(self.finish(task)["status"], "cancelled")
             self.assertTrue(all(p.poll() is not None for p in procs))
+
+    def test_cancel_waits_for_worker_registering_proc(self):
+        """取消与「检查 cancelled → 登记 proc」必须用同一把 procs_lock。
+
+        旧实现先在锁外读 procs，集合为空就直接返回：worker 在持锁检查完
+        cancelled=False、还没 add(proc) 时被切走，取消方这次 kill 看不到它，
+        compute_hashes 的 finally 也看不到（随后卡死在 wait(running)），
+        worker 醒来 add 之后这台 *sum 就再没人 kill，永远占 CPU。
+        """
+        path = self.files / "file"
+        path.write_bytes(b"x")
+        command = self.root / "slow"
+        command.write_text("#!/bin/sh\nexec sleep 30\n")
+        command.chmod(0o700)
+
+        registered = threading.Event()  # worker 已通过 cancelled 检查，正持锁 add
+        release = threading.Event()
+
+        class PausingSet(set):
+            def add(self, item):
+                registered.set()
+                release.wait(2)     # 放大「检查完、还没登记」窗口
+                super().add(item)
+
+        task = {
+            "id": "cancel-register-race", "uid": "1", "path": str(self.files),
+            "status": "running", "cancelled": False,
+            "procs": PausingSet(), "procs_lock": threading.Lock(),
+            "results": None, "error": None, "done": 0, "total": None,
+            "created_at": time.time(), "finished_at": None,
+        }
+        s._tasks[task["id"]] = task
+        worker = threading.Thread(
+            target=s._run_hash_task,
+            args=(task, str(self.files), ["sha256"], False, "", None),
+            daemon=True,
+        )
+
+        def cleanup():
+            release.set()
+            for proc in list(task["procs"] or ()):
+                if proc.poll() is None:
+                    proc.kill()
+
+        self.addCleanup(cleanup)
+        with patch.dict(s.ALGO_CMDS, sha256=str(command)):
+            worker.start()
+            self.assertTrue(registered.wait(3))
+
+            reply = {}
+            canceler = threading.Thread(
+                target=lambda: reply.update(
+                    self.request("hash_cancel", id=task["id"])), daemon=True)
+            canceler.start()
+            # 未修时取消方立即返回（没等 add），并陪 compute_hashes 的 0.25s
+            # 轮询一起走到 finally 的第二次 kill——两次都看到空集合。
+            time.sleep(0.5)
+            release.set()
+            canceler.join(3)
+            worker.join(3)
+            if worker.is_alive():
+                for proc in list(task["procs"] or ()):
+                    if proc.poll() is None:
+                        proc.kill()
+                self.fail("取消后又登记进来的 sha256sum 一直活着，任务卡在 running")
+            self.assertEqual(reply.get("success"), True)
+            self.assertEqual(task["status"], "cancelled")
+            self.assertTrue(all(p.poll() is not None for p in task["procs"] or ()))
