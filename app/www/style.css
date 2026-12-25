@@ -288,7 +288,19 @@ button {
   cursor: pointer;
   transition: opacity .12s;
 }
-.btn-danger:hover { opacity: .85; }
+.btn-danger:hover:not(:disabled) { opacity: .85; }
+.btn-danger:disabled { opacity: .65; cursor: not-allowed; }
+.btn-danger.is-loading::before {
+  content: '';
+  display: inline-block;
+  width: 12px; height: 12px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  border: 2px solid rgba(255,255,255,.45);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin .65s linear infinite;
+}
 
 /* Loading */
 .loading {
