@@ -43,9 +43,22 @@ let activeController = null;
 let currentTaskId = null;
 let cancelRequested = false;
 let abortFallbackTimer = null;
-const ABORT_CONFIRM_TIMEOUT = 10000;  // 点「中止」后等服务端确认的上限
+const ABORT_CONFIRM_TIMEOUT = 10000;  // 服务端确认受理后等待主轮询收尾的上限
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 // ── Algo chips ──────────────────────────────────────────────
 document.querySelectorAll('.algo-chip input[type="checkbox"]').forEach(cb => {
@@ -68,9 +81,82 @@ expectedInput.addEventListener('input', () => {
 });
 
 // ── Abort ───────────────────────────────────────────────────
-function sendCancel(id) {
-  // 通知服务端取消任务（杀掉哈希子进程），下一次轮询会返回 cancelled
-  fetch('api/hash?id=' + id, { method: 'DELETE' }).catch(() => {});
+// 两个入口共用任务 ID 去重。轮询先确认取消或终态时，忽略迟到的 DELETE 响应。
+const pendingCancels = new Set();
+const CANCEL_ATTEMPTS = 3;
+
+async function fetchTimedJSON(url, method, timeout) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const res = await fetch(url, { method, signal: controller.signal });
+    if (res.status >= 500 || res.status === 408 || res.status === 429) {
+      throw new Error('HTTP ' + res.status);
+    }
+    if (!res.ok) return { success: false, error: 'HTTP ' + res.status };
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function setMainCancelling(busy) {
+  cancelRequested = busy;
+  setAbortBusy(abortBtn, busy);
+  loadingText.textContent = busy ? '正在中止，请稍候…' : '计算中，请稍候…';
+}
+
+function confirmCancel(id) {
+  pendingCancels.delete(id);
+  if (currentTaskId !== id || abortFallbackTimer !== null) return;
+  clearError();
+  setMainCancelling(true);
+  // 只在确认受理后限制等待收尾的时间，不能打断尚未返回 ID 的提交。
+  abortFallbackTimer = setTimeout(() => {
+    if (currentTaskId === id) activeController.abort();
+  }, ABORT_CONFIRM_TIMEOUT);
+}
+
+async function requestCancel(id) {
+  if (pendingCancels.has(id)) return;
+  pendingCancels.add(id);
+  if (id === currentTaskId) {
+    clearError();
+    setMainCancelling(true);
+  }
+  tasksError.hidden = true;
+  refreshTaskRows();
+  let error = '';
+  for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt++) {
+    if (attempt) await sleep(250 * attempt);
+    if (!pendingCancels.has(id)) return;
+    try {
+      const d = await fetchTimedJSON('api/hash?id=' + encodeURIComponent(id), 'DELETE', 3000);
+      error = d.success ? '' : d.error || '服务端拒绝请求';
+      break;
+    } catch (e) {
+      error = e.name === 'AbortError' ? '请求超时' : e.message;
+    }
+  }
+  if (!pendingCancels.has(id)) return;
+  if (!error) {
+    confirmCancel(id);
+  } else {
+    pendingCancels.delete(id);
+    const msg = '中止未确认（' + error + '），请检查任务状态后重试';
+    if (id === currentTaskId) {
+      setMainCancelling(false);
+      showError(msg);
+    }
+    if (!tasksOverlay.hidden) {
+      const row = taskRows?.find(t => t.id === id);
+      tasksError.dataset.taskId = id;
+      tasksError.textContent = row ? taskName(row.path) + '：' + msg : msg;
+      tasksError.hidden = false;
+      refreshTaskRows();
+    }
+  }
+  if (!tasksOverlay.hidden) loadTasks();
 }
 
 function setAbortBusy(btn, busy) {
@@ -81,20 +167,12 @@ function setAbortBusy(btn, busy) {
 }
 
 abortBtn.addEventListener('click', () => {
-  // 点击后按钮立即进入 loading 且 disabled，浏览器不会再派发第二次 click
   if (!activeController || cancelRequested || abortBtn.disabled) return;
-  cancelRequested = true;
-  setAbortBusy(abortBtn, true);
-  loadingText.textContent = '正在中止，请稍候…';
-  // 任务 id 尚未返回时只挂起取消，run() 拿到 id 后立即补发，
-  // 避免服务端任务成为无人认领、无法取消的孤儿
-  if (currentTaskId) sendCancel(currentTaskId);
-  // 服务端一直不确认（DELETE 丢失、旧版卡住）时不能让按钮永久停在 loading：
-  // 到点主动断开轮询，这原本是「第二次点击」的兜底职责。
-  abortFallbackTimer = setTimeout(() => {
-    abortFallbackTimer = null;
-    if (activeController) activeController.abort();
-  }, ABORT_CONFIRM_TIMEOUT);
+  if (currentTaskId) requestCancel(currentTaskId);
+  else {
+    setMainCancelling(true);
+    loadingText.textContent = '正在等待任务 ID，收到后会自动中止。也可打开「当前任务」查看。';
+  }
 });
 
 // ── Submit ──────────────────────────────────────────────────
@@ -131,7 +209,9 @@ async function run() {
     const data = await res.json();
     if (!data.success) { showError(data.error || '计算失败'); return; }
     currentTaskId = data.task;
-    if (cancelRequested) sendCancel(currentTaskId);  // 中止点在任务 id 返回之前：补发取消
+    // ID 返回前可能已在列表发起中止，或在主界面点了中止等待补发。
+    if (pendingCancels.has(currentTaskId)) setMainCancelling(true);
+    else if (cancelRequested) requestCancel(currentTaskId);
 
     // pollTask 对每个增量分片（含终态那次）都会回调 onProgress，所以这里不再做
     // 兜底合并——增量协议下重复喂同一批结果会把行渲染两遍
@@ -139,13 +219,14 @@ async function run() {
       mergeResults(partial);
       renderNewRows(partial);
     });
+    if (d.status === 'done') clearError();
     if (d.status === 'error') { showError(d.error || '计算失败'); return; }
     if (d.status === 'cancelled') {
       showError(state.size > 0 ? '已中止计算，已完成部分的结果已保留' : '已中止计算');
     }
   } catch (e) {
     if (e.name === 'AbortError') {
-      showError('等待中止超时，已断开轮询；服务端可能仍在计算');
+      showError('等待中止超时，请在「当前任务」中查看服务端状态');
     } else {
       showError('网络请求失败：' + e.message);
     }
@@ -164,7 +245,7 @@ async function pollTask(id, signal, onProgress) {
   let failures = 0;
   let have = 0;  // 已收到的结果条数，作为下次请求的 since 游标
   while (true) {
-    await sleep(delay);
+    await sleep(delay, signal);
     let d;
     try {
       // since 让服务端只回传增量：全量轮询下响应体与前端合并开销都是 O(结果数)
@@ -180,6 +261,11 @@ async function pollTask(id, signal, onProgress) {
       continue;
     }
     if (!d.success) return { status: 'error', error: d.error || '查询任务状态失败' };
+    if (d.status !== 'running') {
+      pendingCancels.delete(id);
+      clearTimeout(abortFallbackTimer);
+      abortFallbackTimer = null;
+    } else if (d.cancelling) confirmCancel(id);
     // 运行中即时合并已完成的结果并渲染，让用户不必等全部算完才看到
     if (d.results && d.results.length) {
       have += d.results.length;
@@ -309,6 +395,7 @@ function scheduleConvert() {
     _semPending = new Set(all.slice(CONVERT_BATCH));
     await convertPaths(all.slice(0, CONVERT_BATCH));
     applyRowTitles();
+    applyTaskTitles();
     scheduleConvert();
   }, 300);
 }
@@ -809,7 +896,7 @@ function renderPager(page, pages) {
 
 // ── 当前任务 ────────────────────────────────────────────────
 // 服务端 _tasks 里当前 uid 的任务池快照；不区分提交它的页面，刷新前的任务
-// 也能看到。弹窗打开期间每 1.2s 刷新一次，进行中的任务可以逐项中止。
+// 也能看到。弹窗可见且有运行任务时每 1.2s 刷新一次，进行中的任务可以逐项中止。
 const tasksBtn     = $('tasks-btn');
 const tasksOverlay = $('tasks-overlay');
 const tasksList    = $('tasks-list');
@@ -818,7 +905,8 @@ const tasksClose   = $('tasks-close');
 let tasksSeq = 0;
 let tasksTimer = null;
 let tasksSig = '';
-const tasksAborting = new Set();  // 本页点了中止、还没被列表证实为终态的任务
+const tasksError = $('tasks-error');
+let taskRows = null;
 
 tasksBtn.addEventListener('click', openTasks);
 tasksClose.addEventListener('click', closeTasks);
@@ -826,11 +914,12 @@ tasksOverlay.addEventListener('click', e => { if (e.target === tasksOverlay) clo
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !tasksOverlay.hidden) closeTasks(); });
 tasksList.addEventListener('click', e => {
   const btn = e.target.closest('.task-abort');
-  if (btn && !btn.disabled) abortListedTask(btn, btn.dataset.taskId);
+  if (btn && !btn.disabled) requestCancel(btn.dataset.taskId);
 });
 
 function openTasks() {
   tasksOverlay.hidden = false;
+  tasksError.hidden = true;
   tasksList.innerHTML = '<p class="hist-empty">加载中…</p>';
   tasksSig = '';
   loadTasks();
@@ -838,36 +927,65 @@ function openTasks() {
 
 function closeTasks() {
   tasksOverlay.hidden = true;
+  taskRows = null;
+  pauseTasks();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (tasksOverlay.hidden) return;
+  if (document.hidden) pauseTasks();
+  else loadTasks();
+});
+
+function pauseTasks() {
   tasksSeq++;                // 丢弃在途响应，也让它的下一轮定时器不再排队
   clearTimeout(tasksTimer);
   tasksTimer = null;
 }
 
 async function loadTasks() {
+  if (document.hidden || tasksOverlay.hidden) return;
   const seq = ++tasksSeq;
   clearTimeout(tasksTimer);
   tasksTimer = null;
   let data = null;
   try {
-    const res = await fetch('api/hash/tasks');
-    data = await res.json();
+    data = await fetchTimedJSON('api/hash/tasks', 'GET', 10000);
   } catch { /* 下面按失败处理 */ }
   if (seq !== tasksSeq || tasksOverlay.hidden) return;
   if (!data || !data.success) {
+    taskRows = null;
     tasksList.innerHTML = '<p class="hist-empty">加载失败</p>';
     tasksSig = '';
   } else {
-    const sig = JSON.stringify(data.tasks);
-    if (sig !== tasksSig) {   // 没变化就不重建 DOM，避免打断点按钮的点击
-      tasksSig = sig;
-      renderTasks(data.tasks);
+    taskRows = data.tasks;
+    if (!taskRows.some(t => t.id === tasksError.dataset.taskId && t.status === 'running' && !t.cancelling)) {
+      tasksError.hidden = true;
     }
+    for (const t of taskRows) {
+      // 列表可能比 DELETE 更早报告终态。主轮询还要收取结果，仍需超时保护。
+      if (t.cancelling || (t.status !== 'running' && pendingCancels.has(t.id))) {
+        confirmCancel(t.id);
+      }
+    }
+    refreshTaskRows();
   }
-  tasksTimer = setTimeout(loadTasks, 1200);
+  const idle = taskRows && !taskRows.some(t => t.status === 'running');
+  tasksTimer = setTimeout(loadTasks, idle ? 5000 : 1200);
+}
+
+function refreshTaskRows() {
+  if (!taskRows) return;
+  // 本地请求状态也参与比较，失败后即使任务进度没变化也要恢复新 DOM 上的按钮。
+  const sig = JSON.stringify([taskRows, taskRows.map(taskState)]);
+  if (sig === tasksSig) return;
+  tasksSig = sig;
+  renderTasks(taskRows);
 }
 
 function taskState(t) {
-  if (t.status === 'running' && (t.cancelling || tasksAborting.has(t.id))) return 'cancelling';
+  const requested = pendingCancels.has(t.id) || (currentTaskId === t.id && cancelRequested);
+  if (t.status === 'running' && (t.cancelling || requested)) return 'cancelling';
   return t.status;
 }
 
@@ -897,7 +1015,6 @@ function renderTasks(tasks) {
   const tbody = table.querySelector('tbody');
 
   for (const t of tasks) {
-    if (t.status !== 'running') tasksAborting.delete(t.id);
     const st = taskState(t);
     const cancelling = st === 'cancelling';
     const progress = t.total == null
@@ -911,7 +1028,7 @@ function renderTasks(tasks) {
       : '';
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td class="ht-path" title="${esc(t.path)}">${esc(baseName(t.path))}</td>
+      <td class="ht-path" title="${esc(taskTitle(t.path))}">${esc(taskName(t.path))}</td>
       <td class="ht-algo">${esc(algos)}</td>
       <td class="ht-time">${esc(progress)}</td>
       <td class="ht-time"><span class="task-state ts-${esc(st)}">${esc(TASK_STATE_LABEL[st] || st)}</span></td>
@@ -922,30 +1039,24 @@ function renderTasks(tasks) {
 
   tasksList.innerHTML = '';
   tasksList.appendChild(table);
+  queueConvert(tasks.map(t => t.path));
 }
 
-async function abortListedTask(btn, id) {
-  if (tasksAborting.has(id)) return;
-  tasksAborting.add(id);
-  setAbortBusy(btn, true);
-  let err = '';
-  try {
-    const res = await fetch('api/hash?id=' + encodeURIComponent(id), { method: 'DELETE' });
-    const d = await res.json();
-    if (!d.success) err = d.error || '中止失败';
-  } catch { err = '中止失败'; }
-  if (err) {
-    tasksAborting.delete(id);
-    if (btn.isConnected) {
-      setAbortBusy(btn, false);
-      btn.textContent = err;
-      setTimeout(() => { if (btn.isConnected) btn.textContent = '中止'; }, 1500);
-    }
-    return;
-  }
-  if (!tasksOverlay.hidden) loadTasks();
+function taskName(path) {
+  return baseName(path.replace(/\/+$/, '') || '/');
 }
 
+function taskTitle(path) {
+  return semCache.get(path) || (semDisabled || semCache.has(path) ? path : '');
+}
+
+function applyTaskTitles() {
+  if (!taskRows) return;
+  tasksList.querySelectorAll('.ht-path').forEach((cell, index) => {
+    const path = taskRows[index].path;
+    cell.title = taskTitle(path);
+  });
+}
 
 // ── State ────────────────────────────────────────────────────
 function mergeResults(newResults) {

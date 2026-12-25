@@ -237,6 +237,7 @@ def _int_param(qs, name, default):
 # task id，由后台线程计算，前端轮询 /api/hash/status 获取进度与结果。
 _tasks = {}
 _tasks_lock = threading.Lock()
+_stopping = False  # 与任务注册共用 _tasks_lock
 TASK_TTL = 3600  # 已结束任务保留 1 小时，供前端（含刷新后）取结果
 # 未结束任务的硬上限：timeout=0（前端「无限制」）时子进程可以永久阻塞，
 # 这类任务 finished_at 永远是 None，只按 TASK_TTL 回收的话会永远留在内存里
@@ -267,7 +268,8 @@ def _cancel_task(task):
             try:
                 proc.kill()
             except Exception:
-                pass
+                print(f"HashFile: kill failed task={task['id']} pid={proc.pid}", flush=True)
+                traceback.print_exc()
 
 
 def _cancel_all_tasks():
@@ -277,7 +279,9 @@ def _cancel_all_tasks():
     结束进程，已经 Popen 的 *sum 会变成孤儿继续跑满 CPU。收到 SIGTERM 后
     先走这里再退出（见 __main__ 里的信号处理）。
     """
+    global _stopping
     with _tasks_lock:
+        _stopping = True
         tasks = list(_tasks.values())
     for task in tasks:
         try:
@@ -825,15 +829,20 @@ class HashHandler(SimpleHTTPRequestHandler):
             "finished_at": None,
         }
         _purge_tasks()   # 先回收，免得早已结束的任务占着配额
+        # 检查和注册必须原子完成，响应写入放在锁外，避免慢连接阻塞停服清理。
         with _tasks_lock:
+            stopping = _stopping
             running = sum(1 for t in _tasks.values()
                           if t["uid"] == uid and not t["finished_at"])
-            if running >= MAX_TASKS_PER_UID:
-                return self._json({
-                    "success": False,
-                    "error": f"同时进行的计算任务不能超过 {MAX_TASKS_PER_UID} 个，请等待或中止后再试",
-                }, 429)
-            _tasks[task["id"]] = task
+            if not stopping and running < MAX_TASKS_PER_UID:
+                _tasks[task["id"]] = task
+        if stopping:
+            return self._json({"success": False, "error": "服务正在停止"}, 503)
+        if running >= MAX_TASKS_PER_UID:
+            return self._json({
+                "success": False,
+                "error": f"同时进行的计算任务不能超过 {MAX_TASKS_PER_UID} 个，请等待或中止后再试",
+            }, 429)
         threading.Thread(
             target=_run_hash_task,
             args=(task, path, algos, recursive, expected, sub_timeout),
@@ -856,6 +865,7 @@ class HashHandler(SimpleHTTPRequestHandler):
             return self._json({"success": False, "error": "任务不存在或已过期"}, 404)
         resp = {"success": True, "status": task["status"],
                 "done": task["done"], "total": task["total"]}
+        resp["cancelling"] = resp["status"] == "running" and task["cancelled"]
         # 运行中也返回已完成的 results，供前端实时渲染。results 只追加、既不重排
         # 也不删除，下标因此是稳定的：客户端用 since 报告已收到的条数，这里只回传
         # 增量。否则每轮都要重传全量，响应体和前端的合并开销都随结果数线性增长。
